@@ -115,8 +115,9 @@ namespace PortableKit.Packer
             }
 
             CountFiles(outDir, r);
-            r.Success = r.FileCount > 0;
-            if (res.ExitCode != 0 && !r.Success)
+            // 必须以进程退出码为准：非零退出说明只解出了部分文件，不能当成完整成功
+            r.Success = res.ExitCode == 0 && r.FileCount > 0;
+            if (res.ExitCode != 0)
             {
                 r.Log += "\n退出码 " + res.ExitCode;
                 string combined = res.StdOut + res.StdErr;
@@ -190,7 +191,9 @@ namespace PortableKit.Packer
             catch { }
 
             CountFiles(outDir, r);
-            r.Success = r.FileCount > 0;
+            r.Success = res.ExitCode == 0 && r.FileCount > 0;
+            if (res.ExitCode != 0)
+                r.Log += "\n7-Zip 退出码 " + res.ExitCode + "：解包不完整（存在错误或损坏数据），不按成功处理。";
             return r;
         }
 
@@ -205,6 +208,7 @@ namespace PortableKit.Packer
             var res = Proc.Run(msiexec,
                 args + " /L*v \"" + Path.Combine(outDir, "_msi.log") + "\"", 300000);
             r.Log = "退出码 " + res.ExitCode + "\n" + res.StdErr;
+            int exitCode = res.ExitCode;
 
             // 管理安装最常见的失败原因是当前进程没有管理员提升（1603/1925）。
             // 用 runas 重试一次：会弹 UAC，用户点"是"后以管理员静默安装。
@@ -221,20 +225,29 @@ namespace PortableKit.Packer
                     using (var p = System.Diagnostics.Process.Start(psi))
                     {
                         if (p != null && p.WaitForExit(300000) && p.HasExited)
-                            r.Log += "\n提升后退出码 " + p.ExitCode;
+                        {
+                            exitCode = p.ExitCode;
+                            r.Log += "\n提升后退出码 " + exitCode;
+                        }
                         else
+                        {
+                            exitCode = -1;
                             r.Log += "\n提升后超时或被取消。";
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
+                    exitCode = -2;
                     r.Log += "\n提升重试失败：" + ex.Message;
                 }
             }
 
             DeleteQuiet(Path.Combine(outDir, "_msi.log"));
             CountFiles(outDir, r);
-            r.Success = r.FileCount > 0;
+            r.Success = exitCode == 0 && r.FileCount > 0;
+            if (!r.Success && exitCode != 0)
+                r.Log += "\n管理安装最终退出码 " + exitCode + "，解压不完整。";
             return r;
         }
 
@@ -251,7 +264,9 @@ namespace PortableKit.Packer
             var res = Proc.Run(exe, "x -y -o\"" + outDir + "\" \"" + installer + "\"", 180000);
             r.Log = res.StdOut + res.StdErr;
             CountFiles(outDir, r);
-            r.Success = r.FileCount > 0;
+            r.Success = res.ExitCode == 0 && r.FileCount > 0;
+            if (res.ExitCode != 0)
+                r.Log += "\n7za 退出码 " + res.ExitCode + "：直接展开不完整，不按成功处理。";
             return r;
         }
 

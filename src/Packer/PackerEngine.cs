@@ -186,10 +186,11 @@ namespace PortableKit.Packer
                 }
 
                 // ── 5. 生成启动器
+                bool launcherOk = !opt.GenerateLauncher;
                 if (opt.GenerateLauncher)
                 {
                     log("[5/7] 生成启动器…");
-                    WriteLauncher(outRoot, appName, mainExe, opt, log, res);
+                    launcherOk = WriteLauncher(outRoot, appName, mainExe, opt, log, res);
                 }
 
                 // ── 6. 生成 .reg
@@ -206,8 +207,11 @@ namespace PortableKit.Packer
                     WriteReadme(outRoot, appName, res, opt, log);
                 }
 
-                res.Success = !string.IsNullOrEmpty(mainExe) || !opt.DoUnpack;
-                if (!res.Success) res.Error = "未能定位主程序，输出不完整。";
+                // 只要要求生成启动器，启动器复制成功就是打包成功的前提（避免缺入口 EXE 却报完成）
+                res.Success = (!string.IsNullOrEmpty(mainExe) || !opt.DoUnpack) && launcherOk;
+                if (!res.Success && string.IsNullOrEmpty(res.Error))
+                    res.Error = launcherOk ? "未能定位主程序，输出不完整。"
+                                          : "启动器生成失败，便携目录缺少入口 EXE。";
                 log(res.Success ? "✓ 完成：" + outRoot : "✗ 结束（不完整）");
             }
             catch (Exception ex)
@@ -313,7 +317,7 @@ namespace PortableKit.Packer
 
         // ════════════════ 启动器 ════════════════
 
-        void WriteLauncher(string outRoot, string appName, string mainExe,
+        bool WriteLauncher(string outRoot, string appName, string mainExe,
                            PackOptions opt, Action<string> log, PackResult res)
         {
             // 复制启动器模板
@@ -345,13 +349,22 @@ namespace PortableKit.Packer
                     File.Copy(_launcherTemplate, dest, true);
                     res.GeneratedFiles.Add(dest);
                     log("    启动器：" + Path.GetFileName(dest));
+                    return true;
                 }
-                catch (Exception ex) { log("    复制启动器失败：" + ex.Message); }
+                catch (Exception ex)
+                {
+                    log("    复制启动器失败：" + ex.Message);
+                    res.Warnings.Add("复制启动器失败：" + ex.Message);
+                    res.Error = "复制启动器失败：" + ex.Message;
+                    return false;
+                }
             }
             else
             {
                 log("    ⚠ 缺少启动器模板，只生成了配置。");
                 res.Warnings.Add("启动器模板缺失，便携目录里没有入口 exe。");
+                res.Error = "启动器模板缺失，便携目录里没有入口 exe。";
+                return false;
             }
         }
 
