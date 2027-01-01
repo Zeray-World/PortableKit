@@ -190,6 +190,8 @@ namespace PortableKit.Launcher
         {
             if (string.IsNullOrEmpty(s)) return def;
             s = s.Trim();
+            int semi = s.IndexOf(';');
+            if (semi >= 0) s = s.Substring(0, semi).Trim();
             return s == "1" || s.Equals("true", StringComparison.OrdinalIgnoreCase) ||
                    s.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
                    s.Equals("是", StringComparison.OrdinalIgnoreCase);

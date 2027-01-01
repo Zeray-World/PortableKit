@@ -414,10 +414,10 @@ namespace PortableKit.Packer
                 log("    生成 .reg 补丁：" + hklm.Count + " 条系统级项");
             }
 
-            if (opt.ExtraRegOps.Count > 0)
+            if (hklm.Count > 0)
             {
                 string clean = Path.Combine(outRoot, "清理注册表.reg");
-                File.WriteAllText(clean, RegGenerator.BuildCleanupReg(hklm, hkcu, appName + " 残留清理"),
+                File.WriteAllText(clean, RegGenerator.BuildCleanupReg(hklm, null, appName + " 残留清理"),
                     new UnicodeEncoding(false, true));
                 res.GeneratedFiles.Add(clean);
             }

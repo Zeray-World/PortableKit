@@ -69,19 +69,19 @@ namespace PortableKit.Packer
             return sb.ToString();
         }
 
-        /// <summary>生成清理用的 .reg（删除这些项）。</summary>
+        /// <summary>生成清理用的 .reg（删除这些项）。只清理经补丁写入的系统级项；
+        /// HKCU 项由启动器退出回滚恢复原值，绝不能列进清理文件，否则会把用户原设置删掉。</summary>
         public static string BuildCleanupReg(List<LauncherConfig.RegOp> hklm, List<LauncherConfig.RegOp> hkcu, string header)
         {
             var sb = new StringBuilder();
             sb.AppendLine("Windows Registry Editor Version 5.00");
             sb.AppendLine();
             sb.AppendLine("; " + header);
-            sb.AppendLine("; 用途：卸载便携版后清除残留。双击导入即可。");
-            sb.AppendLine("; 注意：删除的是【值】，不删整个键，避免误删系统键。");
+            sb.AppendLine("; 用途：卸载便携版后清除补丁残留。双击导入即可。");
+            sb.AppendLine("; 注意：仅删除本次补丁写入的系统级值，用户级 HKCU 由启动器自动回滚，不在此清理。");
             sb.AppendLine();
 
             AppendDeletes(sb, hklm, null);
-            AppendDeletes(sb, hkcu, "HKEY_CURRENT_USER");
             return sb.ToString();
         }
 

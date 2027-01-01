@@ -72,17 +72,36 @@ namespace PortableKit.Launcher
 
             bool useJournal = cfg.UseRegistryJournal && cfg.RegistryOps.Count > 0;
 
-            if (useJournal)
+            if (useJournal && !opt.DryRun)
             {
-                Log("准备注册表项 " + cfg.RegistryOps.Count + " 条…");
-                foreach (var op in cfg.RegistryOps)
+                // 双开协调：同一便携目录共享首个实例建立的原始快照，后续实例不再把临时值 P 当原值备份
+                string mutexName = JournalMutexName(_journal.StateFile);
+                var mutex = new System.Threading.Mutex(false, mutexName);
+                bool locked = false;
+                try
                 {
-                    if (opt.DryRun) continue;
-                    string expanded = ExpandVars(op.Data, root);
-                    object val = ConvertValue(op.Kind, expanded);
-                    var kind = MapKind(op.Kind);
-                    bool ok = _journal.SafeSetValue(op.Hive, op.SubKey, op.Name, val, kind);
-                    if (!ok) Log("  写入失败：" + op.SubKey + "\\" + op.Name, false);
+                    try { locked = mutex.WaitOne(TimeSpan.FromSeconds(10)); } catch { }
+                    if (_journal.LoadPersisted())
+                    {
+                        Log("复用同目录现有注册表事务快照（双开协调），不重复覆盖。", false);
+                    }
+                    else
+                    {
+                        Log("准备注册表项 " + cfg.RegistryOps.Count + " 条…");
+                        foreach (var op in cfg.RegistryOps)
+                        {
+                            string expanded = ExpandVars(op.Data, root);
+                            object val = ConvertValue(op.Kind, expanded);
+                            var kind = MapKind(op.Kind);
+                            bool ok = _journal.SafeSetValue(op.Hive, op.SubKey, op.Name, val, kind);
+                            if (!ok) Log("  写入失败：" + op.SubKey + "\\" + op.Name, false);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (locked) { try { mutex.ReleaseMutex(); } catch { } }
+                    try { mutex.Close(); } catch { }
                 }
             }
 
@@ -113,23 +132,26 @@ namespace PortableKit.Launcher
                 }
             }
 
-            // ── 3. 预拷贝文件
-            foreach (var spec in cfg.PreCopyFiles)
+            // ── 3. 预拷贝文件（演练模式只校验，不覆盖用户文件）
+            if (!opt.DryRun)
             {
-                var parts = spec.Split('|');
-                if (parts.Length < 2) continue;
-                try
+                foreach (var spec in cfg.PreCopyFiles)
                 {
-                    string src = Path.Combine(root, parts[0].Trim());
-                    string dst = Path.Combine(root, parts[1].Trim());
-                    if (File.Exists(src))
+                    var parts = spec.Split('|');
+                    if (parts.Length < 2) continue;
+                    try
                     {
-                        EnsureDirs(Path.GetDirectoryName(dst));
-                        File.Copy(src, dst, true);
-                        Log("已恢复文件：" + parts[1].Trim());
+                        string src = Path.Combine(root, parts[0].Trim());
+                        string dst = Path.Combine(root, parts[1].Trim());
+                        if (File.Exists(src))
+                        {
+                            EnsureDirs(Path.GetDirectoryName(dst));
+                            File.Copy(src, dst, true);
+                            Log("已恢复文件：" + parts[1].Trim());
+                        }
                     }
+                    catch (Exception ex) { Log("恢复文件失败：" + ex.Message, false); }
                 }
-                catch (Exception ex) { Log("恢复文件失败：" + ex.Message, false); }
             }
 
             // ── 4. 拉起主程序
@@ -290,6 +312,17 @@ namespace PortableKit.Launcher
                 }
                 if (!alive) break;
                 System.Threading.Thread.Sleep(300);
+            }
+        }
+
+        static string JournalMutexName(string stateFile)
+        {
+            using (var md5 = System.Security.Cryptography.MD5.Create())
+            {
+                byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(stateFile).ToUpperInvariant()));
+                var sb = new StringBuilder("Local\\PortableKit.RegJournal.");
+                foreach (byte b in h) sb.Append(b.ToString("x2"));
+                return sb.ToString();
             }
         }
 

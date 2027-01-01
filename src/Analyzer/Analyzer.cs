@@ -169,6 +169,12 @@ namespace PortableKit.Analyzer
             }
 
             r.MainExePe = best;
+            if (best != null)
+            {
+                // 已从容器解出并解析了有效主程序 PE，不再是“未分析”状态
+                r.NotAnalyzed = false;
+                r.NotAnalyzedReason = "";
+            }
             if (bestPath != null)
             {
                 r.Notes.Add("主程序候选：" + Path.GetFileName(bestPath));

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using Microsoft.Win32;
 using PortableKit.Common;
 
@@ -62,9 +64,13 @@ namespace PortableKit.Launcher
                     {
                         if (k != null)
                         {
-                            op.Existed = k.GetValueNames() != null && Array.IndexOf(k.GetValueNames(), valueName) >= 0;
-                            if (op.Existed) op.Value = k.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                            op.ValueKind = k.GetValueKind(valueName);
+                            string actual = FindValueName(k, valueName);
+                            op.Existed = actual != null;
+                            if (op.Existed)
+                            {
+                                op.Value = k.GetValue(actual, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                op.ValueKind = k.GetValueKind(actual);
+                            }
                         }
                     }
                 }
@@ -99,11 +105,12 @@ namespace PortableKit.Launcher
                     {
                         // 记录子键是否已存在：不存在则说明是我们创建的，回滚时要删干净
                         backup.KeyExisted = (k != null);
-                        if (k != null && Array.IndexOf(k.GetValueNames(), valueName) >= 0)
+                        string actual = k != null ? FindValueName(k, valueName) : null;
+                        if (actual != null)
                         {
                             backup.Existed = true;
-                            backup.Value = k.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                            backup.ValueKind = k.GetValueKind(valueName);
+                            backup.Value = k.GetValue(actual, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                            backup.ValueKind = k.GetValueKind(actual);
                         }
                     }
 
@@ -155,9 +162,10 @@ namespace PortableKit.Launcher
                         {
                             using (var k = baseKey.OpenSubKey(op.SubKey, true))
                             {
-                                if (k != null && Array.IndexOf(k.GetValueNames(), op.ValueName) >= 0)
+                                string actual = k != null ? FindValueName(k, op.ValueName) : null;
+                                if (actual != null)
                                 {
-                                    k.DeleteValue(op.ValueName, false);
+                                    k.DeleteValue(actual, false);
                                     restored++;
                                 }
                             }
@@ -205,7 +213,9 @@ namespace PortableKit.Launcher
             }
 
             lock (_lock) { _ops.Clear(); }
-            try { if (!string.IsNullOrEmpty(_stateFile) && File.Exists(_stateFile)) File.Delete(_stateFile); } catch { }
+            // 只有本次事务确实持有快照时才清理日志；空事务（如 dryrun）绝不动可能遗留的旧日志
+            if (snapshot.Count > 0)
+                try { if (!string.IsNullOrEmpty(_stateFile) && File.Exists(_stateFile)) File.Delete(_stateFile); } catch { }
             return restored;
         }
 
@@ -239,22 +249,100 @@ namespace PortableKit.Launcher
             return null;
         }
 
+        static string FindValueName(RegistryKey k, string valueName)
+        {
+            if (k == null) return null;
+            foreach (var n in k.GetValueNames())
+                if (string.Equals(n, valueName, StringComparison.OrdinalIgnoreCase)) return n;
+            return null;
+        }
+
         void Persist()
         {
             if (string.IsNullOrEmpty(_stateFile)) return;
             try
             {
-                using (var sw = new StreamWriter(_stateFile, false, System.Text.Encoding.UTF8))
+                using (var sw = new StreamWriter(_stateFile, false, new UTF8Encoding(false)))
                 {
                     lock (_lock)
                     {
                         foreach (var op in _ops)
-                            sw.WriteLine(op.Root + "\t" + op.SubKey + "\t" + op.ValueName + "\t" +
-                                         (op.Existed ? "1" : "0"));
+                            sw.WriteLine(op.Root + "\t" + op.SubKey + "\t" + (op.ValueName ?? "") + "\t" +
+                                         (op.Existed ? "1" : "0") + "\t" + (op.KeyExisted ? "1" : "0") + "\t" +
+                                         (int)op.ValueKind + "\t" + SerializeValue(op.Value));
                     }
                 }
             }
             catch { }
+        }
+
+        static string SerializeValue(object v)
+        {
+            if (v is byte[]) return "b\t" + Convert.ToBase64String((byte[])v);
+            if (v is string[])
+            {
+                var arr = (string[])v;
+                var enc = new string[arr.Length];
+                for (int i = 0; i < arr.Length; i++)
+                    enc[i] = Convert.ToBase64String(Encoding.UTF8.GetBytes(arr[i] ?? ""));
+                return "m\t" + string.Join(",", enc);
+            }
+            if (v is int) return "i\t" + ((int)v).ToString(CultureInfo.InvariantCulture);
+            if (v is long) return "l\t" + ((long)v).ToString(CultureInfo.InvariantCulture);
+            return "s\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(Convert.ToString(v ?? "") ?? ""));
+        }
+
+        /// <summary>从 StateFile 加载已持久化的完整快照（供双开后续实例复用原始备份，避免把新值 P 当原值备份）。</summary>
+        public bool LoadPersisted()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(_stateFile) || !File.Exists(_stateFile)) return false;
+                var loaded = new List<Op>();
+                foreach (var line in File.ReadAllLines(_stateFile))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var p = line.Split('\t');
+                    if (p.Length < 8) continue;
+                    var op = new Op
+                    {
+                        Root = p[0],
+                        SubKey = p[1],
+                        ValueName = p[2],
+                        Existed = p[3] == "1",
+                        KeyExisted = p[4] == "1",
+                        ValueKind = (RegistryValueKind)int.Parse(p[5], CultureInfo.InvariantCulture)
+                    };
+                    string data = p[7];
+                    switch (p[6])
+                    {
+                        case "b": op.Value = Convert.FromBase64String(data); break;
+                        case "m":
+                        {
+                            if (data.Length == 0) op.Value = new string[0];
+                            else
+                            {
+                                var parts = data.Split(',');
+                                var vals = new string[parts.Length];
+                                for (int i = 0; i < parts.Length; i++)
+                                    vals[i] = Encoding.UTF8.GetString(Convert.FromBase64String(parts[i]));
+                                op.Value = vals;
+                            }
+                            break;
+                        }
+                        case "i": op.Value = int.Parse(data, CultureInfo.InvariantCulture); break;
+                        case "l": op.Value = long.Parse(data, CultureInfo.InvariantCulture); break;
+                        default:
+                            op.Value = op.Existed ? Encoding.UTF8.GetString(Convert.FromBase64String(data)) : null;
+                            break;
+                    }
+                    loaded.Add(op);
+                }
+                if (loaded.Count == 0) return false;
+                lock (_lock) { _ops.Clear(); _ops.AddRange(loaded); }
+                return true;
+            }
+            catch { return false; }
         }
     }
 }
