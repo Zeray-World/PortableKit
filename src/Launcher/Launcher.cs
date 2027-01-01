@@ -29,6 +29,9 @@ namespace PortableKit.Launcher
 
         readonly List<IntPtr> _staticRegOpens = new List<IntPtr>();
         RegJournal _journal;
+        string _sessionFile;
+        bool _sessionRegistered;
+        bool _cleanupDone;
         string _realHivePath;
         IntPtr _realHive;
 
@@ -69,6 +72,7 @@ namespace PortableKit.Launcher
             // ── 1. 准备注册表事务
             _journal = new RegJournal();
             _journal.StateFile = Path.Combine(dataDir, ".regjournal");
+            _sessionFile = _journal.StateFile + ".session";
 
             bool useJournal = cfg.UseRegistryJournal && cfg.RegistryOps.Count > 0;
 
@@ -97,6 +101,12 @@ namespace PortableKit.Launcher
                             if (!ok) Log("  写入失败：" + op.SubKey + "\\" + op.Name, false);
                         }
                     }
+                    // 登记当前实例 PID 到共享会话列表，只有最后一个活跃实例退出才回滚临时配置
+                    var pids = ReadAliveSessionPids(_sessionFile);
+                    int selfPid = Process.GetCurrentProcess().Id;
+                    if (!pids.Contains(selfPid)) pids.Add(selfPid);
+                    WriteSessionPids(_sessionFile, pids);
+                    _sessionRegistered = true;
                 }
                 finally
                 {
@@ -256,24 +266,80 @@ namespace PortableKit.Launcher
         }
 
         /// <summary>
-        /// 回滚注册表并清理。可重入。
+        /// 回滚注册表并清理。可重入：只有共享会话中最后一个活跃实例退出时才执行回滚，
+        /// 避免双开时先关闭的实例提前撤销另一运行实例仍需要的临时配置。
         /// </summary>
         void Cleanup()
         {
-            if (_journal != null)
+            if (_cleanupDone) return;
+            _cleanupDone = true;
+            if (_journal != null && _sessionRegistered)
             {
-                int n = _journal.Rollback();
-                if (n > 0) Log("已回滚注册表项 " + n + " 条。");
+                string mutexName = JournalMutexName(_journal.StateFile);
+                var mutex = new System.Threading.Mutex(false, mutexName);
+                bool locked = false;
+                try
+                {
+                    try { locked = mutex.WaitOne(TimeSpan.FromSeconds(10)); } catch { }
+                    var pids = ReadAliveSessionPids(_sessionFile);
+                    int selfPid = Process.GetCurrentProcess().Id;
+                    pids.RemoveAll(delegate (int pid) { return pid == selfPid; });
+                    if (pids.Count > 0)
+                    {
+                        WriteSessionPids(_sessionFile, pids);
+                        Log("仍有 " + pids.Count + " 个实例在运行，保留临时注册表配置至最后退出。", false);
+                    }
+                    else
+                    {
+                        int n = _journal.Rollback();
+                        if (n > 0) Log("已回滚注册表项 " + n + " 条。");
+                        try { if (File.Exists(_sessionFile)) File.Delete(_sessionFile); } catch { }
+                    }
+                }
+                finally
+                {
+                    if (locked) { try { mutex.ReleaseMutex(); } catch { } }
+                    try { mutex.Close(); } catch { }
+                }
             }
             if (_realHive != IntPtr.Zero)
             {
                 Native.RegCloseKey(_realHive);
                 _realHive = IntPtr.Zero;
             }
+        }
+
+        static List<int> ReadAliveSessionPids(string path)
+        {
+            var result = new List<int>();
             try
             {
-                // 自愈：上次异常退出遗留的事务日志
-                // 这里仅清理文件，实际回滚已在 Rollback 完成
+                if (!File.Exists(path)) return result;
+                foreach (var line in File.ReadAllLines(path))
+                {
+                    int pid;
+                    if (!int.TryParse(line.Trim(), out pid) || pid <= 0) continue;
+                    try
+                    {
+                        using (var p = Process.GetProcessById(pid))
+                        {
+                            if (!p.HasExited && !result.Contains(pid)) result.Add(pid);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        static void WriteSessionPids(string path, List<int> pids)
+        {
+            try
+            {
+                var lines = new string[pids.Count];
+                for (int i = 0; i < pids.Count; i++) lines[i] = pids[i].ToString();
+                File.WriteAllLines(path, lines, new UTF8Encoding(false));
             }
             catch { }
         }
